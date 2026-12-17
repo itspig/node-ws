@@ -1,7 +1,6 @@
 'use strict';
 
 process.env.UUID = '11111111-1111-4111-8111-111111111111';
-process.env.DOMAIN = 'example.com';
 process.env.WSPATH = 'api/v3/download.getFile';
 process.env.MAX_EARLY_DATA = '2048';
 process.env.ALLOW_PRIVATE_TARGETS = '1';
@@ -118,14 +117,15 @@ test('DNS query builder and response parser', () => {
   assert.equal(mod.parseDnsMessageA(resp), '1.2.3.4');
 });
 
-test('buildVlessSubscription has only vless ws with ed', () => {
-  const s = Buffer.from(mod.buildVlessSubscription(), 'base64').toString();
-  assert.ok(s.startsWith('vless://'));
-  assert.ok(s.includes('type=ws'));
-  assert.ok(s.includes('path=%2Fapi%2Fv3%2Fdownload.getFile'));
-  assert.ok(s.includes('ed=2048'));
-  assert.ok(!s.includes('trojan://'));
-  assert.equal((s.match(/vless:\/\//g) || []).length, 1);
+test('removed /SUB_PATH: /sub returns 404', async () => {
+  const srv = mod.createHttpServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const code = await new Promise((resolve, reject) => {
+    http.get(`http://127.0.0.1:${port}/sub`, (res) => { res.resume(); resolve(res.statusCode); }).on('error', reject);
+  });
+  assert.equal(code, 404);
+  await new Promise((r) => srv.close(r));
 });
 
 test('integration: early data header handshake', async () => {

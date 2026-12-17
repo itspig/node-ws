@@ -6,7 +6,6 @@ const http = require('http');
 const { WebSocketServer } = require('ws');
 
 process.env.UUID = '11111111-1111-4111-8111-111111111111';
-process.env.DOMAIN = 'example.com';
 process.env.WSPATH = 'api/v3/download.getFile';
 
 const { KomariV2Client, collectBasicInfo, ReportCollector } = require('../komari-v2.js');

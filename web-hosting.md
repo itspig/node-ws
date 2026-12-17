@@ -18,7 +18,7 @@
 ![image](https://github.com/user-attachments/assets/fdeaa875-739d-42e9-b6fc-e50005446a1f)
 
 
-**4：设置index.js权限为777，并修改index.js里的必要环境变量，DOMAIN为必填，WSPATH 建议设置 api/v3/download.getFile，其他见 README**
+**4：设置index.js权限为777，并修改index.js里的必要环境变量（WSPATH 建议设置 api/v3/download.getFile，其他见 README）**
 ![image](https://github.com/user-attachments/assets/5b2cd552-9dc4-4537-a899-967472d83ef2)
 
 ![image](https://github.com/user-attachments/assets/4096918b-46e2-4745-b525-55e5c12d6773)
@@ -37,6 +37,6 @@ Application root为上一步复制的路径，Application URL留空，Applicatio
 ![image](https://github.com/user-attachments/assets/623d3888-e96c-498d-ac9a-84cacca4fea0)
 
 
-**8：返回创建Nodejs App首页，点击重启，然后即可访问 域名/${SUB_PATH} 获取节点, 如果没有修改${SUB_PATH}变量，则默认订阅连接为 https://域名/sub**
+**8：返回创建Nodejs App首页，点击重启；本 fork 已删除订阅入口（无 /SUB_PATH），请按自己的 UUID / WSPATH 手动配置客户端**
 ![image](https://github.com/user-attachments/assets/3aac69a1-3ec3-4909-872f-fd4e1032012e)
 

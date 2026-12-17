@@ -32,10 +32,7 @@ const COMMAND_MUX = 3;
 
 // ============================ 环境变量 ============================
 const UUID = process.env.UUID || '5efabea4-f6d4-91fd-b8f0-17e004c89c60';
-const DOMAIN = process.env.DOMAIN || 'your-domain.com';
 const WSPATH = (process.env.WSPATH || UUID.slice(0, 8)).replace(/^\/+|\/+$/g, '');
-const SUB_PATH = process.env.SUB_PATH || 'sub';
-const NAME = process.env.NAME || '';
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_EARLY_DATA = process.env.MAX_EARLY_DATA !== undefined
   ? Math.max(0, parseInt(process.env.MAX_EARLY_DATA, 10) || 0)
@@ -47,11 +44,6 @@ const ALLOW_PRIVATE_TARGETS = process.env.ALLOW_PRIVATE_TARGETS === '1';
 
 const uuidHex = UUID.replace(/-/g, '');
 const uuidBytes = /^[0-9a-fA-F]{32}$/.test(uuidHex) ? Buffer.from(uuidHex, 'hex') : null;
-
-let CurrentDomain = DOMAIN;
-let Tls = 'tls';
-let CurrentPort = 443;
-let ISP = '';
 
 // ============================ Blocklists ============================
 const BLOCKED_DOMAINS = [
@@ -91,36 +83,6 @@ function isForbiddenTarget(host) {
   if (isBlockedDomain(host)) return true;
   if (!ALLOW_PRIVATE_TARGETS && isPrivateAddress(host)) return true;
   return false;
-}
-
-// ============================ 当前站点信息 ============================
-async function getisp() {
-  try {
-    const res = await axios.get('https://api.ip.sb/geoip', { timeout: 3000, headers: { 'User-Agent': 'Mozilla/5.0' } });
-    ISP = `${res.data.country_code}-${res.data.isp}`.replace(/ /g, '_');
-  } catch (e) {
-    try {
-      const res2 = await axios.get('http://ip-api.com/json', { timeout: 3000, headers: { 'User-Agent': 'Mozilla/5.0' } });
-      ISP = `${res2.data.countryCode}-${res2.data.org}`.replace(/ /g, '_');
-    } catch (e2) {
-      ISP = 'Unknown';
-    }
-  }
-}
-
-async function getip() {
-  if (!DOMAIN || DOMAIN === 'your-domain.com') {
-    try {
-      const res = await axios.get('https://api-ipv4.ip.sb/ip', { timeout: 5000 });
-      const ip = res.data.trim();
-      CurrentDomain = ip; Tls = 'none'; CurrentPort = PORT;
-    } catch (e) {
-      console.error('Failed to get IP', e.message);
-      CurrentDomain = 'change-your-domain.com'; Tls = 'tls'; CurrentPort = 443;
-    }
-  } else {
-    CurrentDomain = DOMAIN; Tls = 'tls'; CurrentPort = 443;
-  }
 }
 
 // ============================ DoH resolver ============================
@@ -476,15 +438,6 @@ function dispatchVless(ws, msg) {
 }
 
 // ============================ HTTP server ============================
-function buildVlessSubscription() {
-  const namePart = NAME ? `${NAME}-${ISP || 'node'}` : (ISP || 'node');
-  const tlsParam = Tls === 'tls' ? 'tls' : 'none';
-  let url = `vless://${UUID}@${CurrentDomain}:${CurrentPort}?encryption=none&security=${tlsParam}&sni=${CurrentDomain}&fp=chrome&type=ws&host=${CurrentDomain}&path=${encodeURIComponent('/' + WSPATH)}`;
-  if (MAX_EARLY_DATA > 0) url += `&ed=${MAX_EARLY_DATA}`;
-  url += `#${encodeURIComponent(namePart)}`;
-  return Buffer.from(url).toString('base64');
-}
-
 function requestPathname(req) {
   try { return new URL(req.url || '/', 'http://localhost').pathname; } catch (e) { return ''; }
 }
@@ -499,12 +452,6 @@ function createHttpServer() {
           if (err) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('Hello world!'); return; }
           res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(content);
         });
-        return;
-      }
-      if (p === '/' + SUB_PATH) {
-        await getisp(); await getip();
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
-        res.end(buildVlessSubscription() + '\n');
         return;
       }
       res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Not Found\n');
@@ -560,10 +507,7 @@ module.exports = {
   buildDnsQuery,
   parseDnsMessageA,
   resolveHost,
-  buildVlessSubscription,
   createHttpServer,
   attachWebSocket,
-  startServer,
-  getip,
-  getisp
+  startServer
 };
