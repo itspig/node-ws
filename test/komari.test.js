@@ -254,3 +254,19 @@ test('collectBasicInfo uses cgroup memory and detects container virtualization',
   assert.ok(r.ram.total > 0);
   assert.ok(r.ram.used >= 0 && r.ram.used <= r.ram.total);
 });
+
+test('getDiskInfo falls back to statfs and respects KOMARI_DISK_TOTAL', () => {
+  const old = process.env.KOMARI_DISK_TOTAL;
+  try {
+    const d = require('../komari-v2.js').getDiskInfo();
+    assert.ok(d.total >= 0 && d.used >= 0);
+    process.env.KOMARI_DISK_TOTAL = '999999999';
+    delete require.cache[require.resolve('../komari-v2.js')];
+    const m2 = require('../komari-v2.js');
+    assert.deepEqual(m2.getDiskInfo(), { total: 999999999, used: 0 });
+  } finally {
+    if (old === undefined) delete process.env.KOMARI_DISK_TOTAL;
+    else process.env.KOMARI_DISK_TOTAL = old;
+    delete require.cache[require.resolve('../komari-v2.js')];
+  }
+});

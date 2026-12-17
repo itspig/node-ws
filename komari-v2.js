@@ -144,22 +144,21 @@ function isVirtualFsRoot() {
 }
 
 function getDiskInfo() {
-  // On Serverless Containers the root is a shared virtiofs mount: statfs('/')
-  // reports the host partition (e.g. ~270 GB), not the container's quota.
-  // If an explicit quota is provided, or the root is a virtual fs, use the
-  // cgroup memory limit as the ephemeral-storage approximation instead.
+  // KOMARI_DISK_TOTAL lets the operator override with a known quota (bytes).
   const envTotal = Number(process.env.KOMARI_DISK_TOTAL);
-  const cm = cgroupMemory();
   if (Number.isFinite(envTotal) && envTotal > 0) {
     return { total: Math.round(envTotal), used: 0 };
   }
-  if (isVirtualFsRoot() && cm && cm.hasLimit) {
-    // Scaleway ties ephemeral storage size to allocated memory; use the
-    // memory quota as a bounded, honest value instead of the host partition.
-    return { total: cm.limit, used: 0 };
-  }
   try {
     const st = fs.statfsSync('/');
+    if (isVirtualFsRoot()) {
+      // Scaleway Serverless (sandbox v1) mounts '/' as a shared virtiofs
+      // partition. statfs total/used describe the HOST (e.g. 270 GB total,
+      // 219 GB used), which is misleading for the container. Report the
+      // available space (bavail * bsize) as the writable allowance instead,
+      // with used=0 so the panel shows free space rather than host usage.
+      return { total: Math.round(st.bavail * st.bsize), used: 0 };
+    }
     const total = st.blocks * st.bsize;
     const used = (st.blocks - st.bfree) * st.bsize;
     return { total: Math.round(total), used: Math.max(0, Math.round(used)) };
