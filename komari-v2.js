@@ -311,6 +311,7 @@ class KomariV2Client {
     this.token = opts.token;
     this.interval = Number(opts.interval) > 0 ? Number(opts.interval) : 3000;
     this.infoInterval = Number(opts.infoInterval) > 0 ? Number(opts.infoInterval) : 300000;
+    this.infoRetryInterval = Number(opts.infoRetryInterval) > 0 ? Number(opts.infoRetryInterval) : 10000;
     this.reconnectInterval = Number(opts.reconnectInterval) > 0 ? Number(opts.reconnectInterval) : 5000;
     this.pingInterval = Number(opts.pingInterval) > 0 ? Number(opts.pingInterval) : 30000;
     this.disableWebSsh = opts.disableWebSsh === true || opts.disableWebSsh === 'true' || process.env.KOMARI_DISABLE_WEB_SSH === '1';
@@ -327,6 +328,10 @@ class KomariV2Client {
     this._ackEventIds = [];
     this._terminalDials = new Set();
     this._terminalSessions = new Map();
+    this._infoRetryTimer = null;
+    this._basicInfoSent = false;
+    this._basicInfoInFlight = false;
+    this._terminalLogAt = 0;
   }
 
   start() {
@@ -345,6 +350,8 @@ class KomariV2Client {
     this.running = false;
     for (const t of [this._reportTimer, this._infoTimer, this._pingTimer, this._reconnectTimer]) if (t) clearInterval(t);
     this._reportTimer = this._infoTimer = this._pingTimer = this._reconnectTimer = null;
+    if (this._infoRetryTimer) clearTimeout(this._infoRetryTimer);
+    this._infoRetryTimer = null;
     for (const id of [...this._terminalSessions.keys()]) this._endTerminalSession(id, true);
     if (this.ws) try { this.ws.close(); } catch (e) {}
     this.ws = null;
@@ -354,7 +361,10 @@ class KomariV2Client {
     if (!this.running) return;
     const ws = new WebSocket(this.wsUrl, { handshakeTimeout: 10000 });
     this.ws = ws;
-    ws.on('open', () => { this.log.log('[komari] connected'); });
+    ws.on('open', () => {
+      this.log.log('[komari] connected');
+      if (!this._basicInfoSent) this._sendBasicInfo();
+    });
     ws.on('message', (data) => this._onMessage(data));
     ws.on('error', () => {});
     ws.on('close', () => {
@@ -388,10 +398,25 @@ class KomariV2Client {
   }
 
   async _sendBasicInfo() {
+    if (this._basicInfoInFlight) return;
+    this._basicInfoInFlight = true;
     try {
       await this._post({ jsonrpc: '2.0', method: 'agent.basicInfo', params: { info: collectBasicInfo() }, id: 'basic-1' });
+      this._basicInfoSent = true;
+      if (this._infoRetryTimer) { clearTimeout(this._infoRetryTimer); this._infoRetryTimer = null; }
     } catch (e) {
-      this.log.error('[komari] basicInfo failed:', e.message);
+      let detail = '';
+      try { if (e && e.response && e.response.data) detail = ' ' + JSON.stringify(e.response.data).slice(0, 300); } catch (e2) {}
+      this.log.error('[komari] basicInfo failed:', e.message + detail);
+      if (this.running && !this._infoRetryTimer) {
+        this._infoRetryTimer = setTimeout(() => {
+          this._infoRetryTimer = null;
+          this._sendBasicInfo();
+        }, this.infoRetryInterval);
+        if (this._infoRetryTimer.unref) this._infoRetryTimer.unref();
+      }
+    } finally {
+      this._basicInfoInFlight = false;
     }
   }
 
@@ -454,7 +479,9 @@ class KomariV2Client {
 
   async _handleFileOperation(params) {
     const result = { uuid: params.uuid || '', request_id: params.request_id || '', ok: false };
-    try {
+    if (this.disableWebSsh) {
+      result.error = 'Remote control is disabled.';
+    } else try {
       result.result = fileOperation(String(params.op || ''), params.args || {});
       result.ok = true;
     } catch (e) { result.error = String(e && e.message ? e.message : e); }
@@ -507,6 +534,10 @@ class KomariV2Client {
       try { ws = await this._dialTerminalWs(id); }
       catch (e) {
         if (e && e.permanent) { this._endTerminalSession(id, false); return; }
+        if (Date.now() - this._terminalLogAt > 60000) {
+          this._terminalLogAt = Date.now();
+          this.log.error('[komari] terminal dial failed:', e && e.message ? e.message : e);
+        }
         await delay(this._terminalSessions.has(id) ? 2000 : 15000);
         continue;
       }

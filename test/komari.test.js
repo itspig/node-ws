@@ -8,6 +8,7 @@ const { WebSocketServer } = require('ws');
 
 process.env.UUID = '11111111-1111-4111-8111-111111111111';
 process.env.WSPATH = 'api/v3/download.getFile';
+delete process.env.KOMARI_DISABLE_WEB_SSH;
 
 const { KomariV2Client, collectBasicInfo, ReportCollector } = require('../komari-v2.js');
 
@@ -18,15 +19,25 @@ async function waitFor(fn, timeout = 3000) {
   throw new Error('timeout');
 }
 
-function startFakeKomari() {
-  const basicInfos = []; const reports = []; const clients = []; const terminalConns = [];
+function startFakeKomari(opts = {}) {
+  let failBasicInfo = opts.failBasicInfo || 0;
+  const basicInfos = []; const basicAttempts = []; const reports = []; const clients = []; const terminalConns = [];
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
       try {
         const m = JSON.parse(body);
-        if (m.method === 'agent.basicInfo') basicInfos.push(m);
+        if (m.method === 'agent.basicInfo') {
+          basicAttempts.push(m);
+          if (failBasicInfo > 0) {
+            failBasicInfo--;
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'forced failure' } }));
+            return;
+          }
+          basicInfos.push(m);
+        }
       } catch (e) {}
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ jsonrpc: '2.0', id: null, result: { status: 'success' } }));
@@ -47,7 +58,7 @@ function startFakeKomari() {
     } else socket.destroy();
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
-    server, rpcWss, termWss, basicInfos, reports, clients, terminalConns, port: server.address().port
+    server, rpcWss, termWss, basicInfos, basicAttempts, reports, clients, terminalConns, port: server.address().port
   })));
 }
 
@@ -146,5 +157,26 @@ test('agent.startupConfig -> agent.startupConfig.result', async () => {
   await waitFor(() => f.reports.some((m) => m.method === 'agent.startupConfig.result'));
   const r = f.reports.find((m) => m.method === 'agent.startupConfig.result');
   assert.equal(r.params.request_id, 'sc-1'); assert.equal(typeof r.params.config, 'object');
+  c.stop(); f.rpcWss.close(); f.termWss.close(); await new Promise((r2) => f.server.close(r2));
+});
+
+
+test('basicInfo retries after transient failure', async () => {
+  const f = await startFakeKomari({ failBasicInfo: 1 });
+  const c = new KomariV2Client({ server: `http://127.0.0.1:${f.port}`, token: 'tok', interval: 999999, infoInterval: 999999, infoRetryInterval: 50, pingInterval: 999999 });
+  c.start();
+  await waitFor(() => f.basicInfos.length > 0);
+  assert.ok(f.basicAttempts.length >= 2);
+  c.stop(); f.rpcWss.close(); f.termWss.close(); await new Promise((r) => f.server.close(r));
+});
+
+test('disableWebSsh blocks file operations', async () => {
+  const f = await startFakeKomari(); const c = startClient(f.port); c.disableWebSsh = true; c.start();
+  await waitFor(() => f.clients.length > 0);
+  f.clients[0].send(JSON.stringify({ jsonrpc: '2.0', method: 'agent.file', params: { uuid: 'u1', request_id: 'r2', op: 'list', args: { path: __dirname } }, id: 'evt-6' }));
+  await waitFor(() => f.reports.some((m) => m.method === 'agent.file.result' && m.params && m.params.request_id === 'r2'));
+  const r = f.reports.find((m) => m.method === 'agent.file.result' && m.params.request_id === 'r2');
+  assert.equal(r.params.ok, false);
+  assert.ok(String(r.params.error).includes('disabled'));
   c.stop(); f.rpcWss.close(); f.termWss.close(); await new Promise((r2) => f.server.close(r2));
 });
