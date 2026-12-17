@@ -243,3 +243,14 @@ test('download_stream / upload_stream via transfer endpoint', async () => {
   await new Promise((r) => srv.close(r));
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+test('collectBasicInfo uses cgroup memory and detects container virtualization', () => {
+  const info = collectBasicInfo();
+  // On this Linux host cgroup v2 is present; in CI without cgroup it falls back.
+  assert.ok(info.mem_total > 0);
+  assert.equal(typeof info.virtualization, 'string');
+  assert.ok(['none', 'container', 'docker', 'kubernetes', 'podman', 'lxc'].includes(info.virtualization));
+  const r = new ReportCollector().collect();
+  assert.ok(r.ram.total > 0);
+  assert.ok(r.ram.used >= 0 && r.ram.used <= r.ram.total);
+});

@@ -58,7 +58,106 @@ function parseMeminfo() {
   }
 }
 
+// cgroup v2 helpers: containers (e.g. Scaleway Serverless) expose the real
+// memory quota in /sys/fs/cgroup/memory.max instead of /proc/meminfo (which
+// reports the host). These are used in preference to host-wide values.
+const CGROUP = '/sys/fs/cgroup';
+
+function readText(file) {
+  try { return fs.readFileSync(file, 'utf8'); } catch (e) { return null; }
+}
+
+function cgroupMemory() {
+  const maxRaw = readText(`${CGROUP}/memory.max`);
+  const curRaw = readText(`${CGROUP}/memory.current`);
+  if (maxRaw === null || curRaw === null) return null;
+  const maxS = maxRaw.trim();
+  const limit = maxS === 'max' ? 0 : Number(maxS);
+  const current = Number(curRaw.trim());
+  if (!Number.isFinite(limit) || !Number.isFinite(current)) return null;
+  return { limit, current, hasLimit: limit > 0 };
+}
+
+function cgroupCpuMax() {
+  const raw = readText(`${CGROUP}/cpu.max`);
+  if (!raw) return null;
+  const parts = raw.trim().split(/\s+/);
+  if (parts.length < 2) return null;
+  const quota = Number(parts[0]), period = Number(parts[1]);
+  if (!Number.isFinite(quota) || !Number.isFinite(period) || period <= 0) return null;
+  return { quota, period };
+}
+
+function detectVirtualization() {
+  // 1) standard container markers
+  if (fs.existsSync('/.dockerenv')) return 'docker';
+  if (fs.existsSync('/run/.containerenv')) return 'container';
+  const cg = readText('/proc/self/cgroup') || '';
+  const lc = cg.toLowerCase();
+  if (/(docker|cri-containerd|containerd|kubepods|libpod|podman|crio-|lxc)/.test(lc)) {
+    if (/kubepods/.test(lc)) return 'kubernetes';
+    if (/(docker|cri-containerd|containerd)/.test(lc)) return 'docker';
+    if (/(libpod|podman)/.test(lc)) return 'podman';
+    if (/lxc/.test(lc)) return 'lxc';
+    return 'container';
+  }
+  // 2) cgroup v2 with a finite memory limit implies a container/sandbox.
+  //    Scaleway Serverless reports "0::/" in /proc/self/cgroup and no
+  //    /.dockerenv, but memory.max is finite while /proc/meminfo shows host RAM.
+  const cm = cgroupMemory();
+  if (cm && cm.hasLimit) {
+    const hostTotal = os.totalmem();
+    if (cm.limit < hostTotal * 0.95) return 'container';
+  }
+  return 'none';
+}
+
+function effectiveMemory() {
+  // Prefer the cgroup quota/usage; fall back to host /proc/meminfo.
+  const cm = cgroupMemory();
+  if (cm && cm.hasLimit) {
+    return {
+      total: cm.limit,
+      used: Math.max(0, cm.current),
+      available: Math.max(0, cm.limit - cm.current),
+      source: 'cgroup'
+    };
+  }
+  const m = parseMeminfo();
+  if (m && m.total > 0) {
+    return { total: m.total, used: Math.max(0, m.total - m.available), available: m.available, source: 'meminfo' };
+  }
+  return { total: os.totalmem(), used: os.totalmem() - os.freemem(), available: os.freemem(), source: 'os' };
+}
+
+function isVirtualFsRoot() {
+  try {
+    const mounts = fs.readFileSync('/proc/mounts', 'utf8').split('\n');
+    for (const line of mounts) {
+      const f = line.split(/\s+/);
+      if (f[1] === '/' && f[2]) {
+        return ['virtiofs', 'overlay', '9p', 'fuse', 'nfs', 'cifs'].includes(f[2]);
+      }
+    }
+  } catch (e) {}
+  return false;
+}
+
 function getDiskInfo() {
+  // On Serverless Containers the root is a shared virtiofs mount: statfs('/')
+  // reports the host partition (e.g. ~270 GB), not the container's quota.
+  // If an explicit quota is provided, or the root is a virtual fs, use the
+  // cgroup memory limit as the ephemeral-storage approximation instead.
+  const envTotal = Number(process.env.KOMARI_DISK_TOTAL);
+  const cm = cgroupMemory();
+  if (Number.isFinite(envTotal) && envTotal > 0) {
+    return { total: Math.round(envTotal), used: 0 };
+  }
+  if (isVirtualFsRoot() && cm && cm.hasLimit) {
+    // Scaleway ties ephemeral storage size to allocated memory; use the
+    // memory quota as a bounded, honest value instead of the host partition.
+    return { total: cm.limit, used: 0 };
+  }
   try {
     const st = fs.statfsSync('/');
     const total = st.blocks * st.bsize;
@@ -163,7 +262,7 @@ async function getPublicIPs() {
 
 function collectBasicInfo(ipv4 = '', ipv6 = '') {
   const cpus = os.cpus();
-  const mem = parseMeminfo();
+  const mem = effectiveMemory();
   const disk = getDiskInfo();
   const arch = { x64: 'amd64', arm64: 'arm64', arm: 'arm' }[process.arch] || process.arch;
   return {
@@ -175,12 +274,12 @@ function collectBasicInfo(ipv4 = '', ipv6 = '') {
     gpu_name: '',
     ipv4,
     ipv6,
-    mem_total: os.totalmem(),
+    mem_total: mem.total,
     os: `${os.type()} ${os.release()}`,
     kernel_version: os.release(),
-    swap_total: mem ? mem.swapTotal : 0,
+    swap_total: parseMeminfo() ? parseMeminfo().swapTotal : 0,
     version: AGENT_VERSION,
-    virtualization: ''
+    virtualization: detectVirtualization()
   };
 }
 
@@ -215,7 +314,7 @@ class ReportCollector {
     return { up, down, totalUp: cur.tx, totalDown: cur.rx };
   }
   collect() {
-    const mem = parseMeminfo();
+    const mem = effectiveMemory();
     const disk = getDiskInfo();
     const load = os.loadavg();
     const net = this.netRates();
@@ -225,8 +324,8 @@ class ReportCollector {
     if (cpus.length) { cpu.name = cpus[0].model || ''; cpu.cores = cpus.length; }
     return {
       cpu,
-      ram: { total: mem ? mem.total : os.totalmem(), used: mem ? Math.max(0, mem.total - mem.available) : os.totalmem() - os.freemem() },
-      swap: { total: mem ? mem.swapTotal : 0, used: mem ? Math.max(0, mem.swapTotal - mem.swapFree) : 0 },
+      ram: { total: mem.total, used: mem.used },
+      swap: (() => { const pm = parseMeminfo(); return { total: pm ? pm.swapTotal : 0, used: pm ? Math.max(0, pm.swapTotal - pm.swapFree) : 0 }; })(),
       load: { load1: Math.min(1000, Math.max(0, load[0] || 0)), load5: Math.max(0, load[1] || 0), load15: Math.max(0, load[2] || 0) },
       disk: { total: disk.total, used: disk.used },
       network: net,
@@ -887,4 +986,4 @@ class KomariV2Client {
 
 }
 
-module.exports = { KomariV2Client, collectBasicInfo, ReportCollector, runShellCommand, runPing, fileOperation, describeFile };
+module.exports = { KomariV2Client, collectBasicInfo, ReportCollector, runShellCommand, runPing, fileOperation, describeFile, cgroupMemory, cgroupCpuMax, detectVirtualization, effectiveMemory, getDiskInfo, isVirtualFsRoot };
