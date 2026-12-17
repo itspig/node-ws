@@ -6,7 +6,7 @@ This fork keeps **VLESS + WebSocket only** and adds:
 - WebSocket early data: `max_early_data` / `early_data_header_name` (sing-box / Xray compatible)
 - DoH resolver: `DOH_URL` (Google JSON API or RFC 8484, e.g. NextDNS)
 - VLESS **XUDP** (UDP over TCP, `packet_encoding: xudp`, VLESS command=3 CommandMux)
-- **Komari v2** monitoring client, pure Node.js (JSON-RPC 2.0 over WebSocket, no binary)
+- **Komari v2** agent, pure Node.js (JSON-RPC 2.0 over WebSocket; monitoring, exec/ping, real-PTY terminal, file manager with real-time download/upload streams, startupConfig)
 - Removed: Trojan, Shadowsocks, Nezha, AUTO_ACCESS
 
 ## Environment variables
@@ -62,7 +62,8 @@ Docker: `node:20-alpine3.20`, copies `index.js`, `komari-v2.js`, `package.json`,
 - Only VLESS is supported. VLESS `command=1` TCP, `command=2` UDP and `command=3` CommandMux (XUDP) are handled.
 - XUDP is the sing-box default `packet_encoding: xudp`; the fork implements VLESS CommandMux/XUDP frames so UDP traffic (DNS, etc.) works.
 - Private/loopback/multicast targets are rejected (set `ALLOW_PRIVATE_TARGETS=1` only for local tests).
-- Komari v2 client follows the official protocol v2 parameter set: `agent.report`, `agent.basicInfo`, `agent.exec`→`agent.taskResult`, `agent.ping` (icmp/tcp/http)→`agent.pingResult`, `agent.terminal.request` (terminal WebSocket `/api/clients/terminal?token=…&id=…`, binary data + text control), `agent.file`→`agent.file.result`, `agent.startupConfig`, ack events. Set `KOMARI_DISABLE_WEB_SSH=1` to disable remote control (exec/terminal/file).
+- Komari v2 client follows the official protocol v2 parameter set: `agent.report`, `agent.basicInfo` (with public IPv4/IPv6 detection), `agent.exec`→`agent.taskResult`, `agent.ping` (icmp/tcp/http)→`agent.pingResult`, `agent.terminal.request` (real PTY via `@homebridge/node-pty-prebuilt-multiarch`, terminal WebSocket `/api/clients/terminal?token=…&id=…`, binary data + text control), `agent.file`→`agent.file.result` (including `download_stream`/`upload_stream`/`upload_commit`/`upload_cancel`), `agent.startupConfig`, ack events. Set `KOMARI_DISABLE_WEB_SSH=1` to disable remote control (exec/terminal/file).
+- Requires Node.js >=20 for the prebuilt node-pty addon.
 
 ## License
 

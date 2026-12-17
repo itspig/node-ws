@@ -21,10 +21,15 @@
 const os = require('os');
 const fs = require('fs');
 const net = require('net');
+const http = require('http');
+const https = require('https');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
 const axios = require('axios');
 const { WebSocket } = require('ws');
+
+let nodePty = null;
+try { nodePty = require('@homebridge/node-pty-prebuilt-multiarch'); } catch (e) { nodePty = null; }
 
 const AGENT_VERSION = 'node-ws-komari/0.2.0';
 
@@ -98,7 +103,65 @@ function countProcesses() {
   try { return fs.readdirSync('/proc').filter((x) => /^\d+$/.test(x)).length; } catch (e) { return 0; }
 }
 
-function collectBasicInfo() {
+const IPV4_ENDPOINTS = [
+  'https://api-ipv4.ip.sb/ip',
+  'https://ipv4.icanhazip.com',
+  'https://api.ipify.org?format=json',
+  'https://www.visa.cn/cdn-cgi/trace',
+  'https://www.qualcomm.cn/cdn-cgi/trace'
+];
+const IPV6_ENDPOINTS = [
+  'https://api6.ipify.org?format=json',
+  'https://ipv6.icanhazip.com',
+  'https://v6.ip.zxinc.org/info.php?type=json',
+  'http://api-ipv6.ip.sb/geoip'
+];
+
+function httpGetText(url, family, timeout = 3500) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(e); return; }
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.get(u, { family, timeout, headers: { 'User-Agent': 'curl/8.0.1' } }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (d) => { if (body.length < 4096) body += d; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+  });
+}
+
+function extractIp(text, family) {
+  const re = family === 4
+    ? /(?:\d{1,3}\.){3}\d{1,3}/g
+    : /[0-9a-fA-F:]{2,}/g;
+  const matches = String(text || '').match(re) || [];
+  for (const m of matches) if (net.isIP(m) === family) return m;
+  return '';
+}
+
+async function getPublicIp(family) {
+  const endpoints = family === 4 ? IPV4_ENDPOINTS : IPV6_ENDPOINTS;
+  for (const ep of endpoints) {
+    try {
+      const r = await httpGetText(ep, family);
+      if (r.status >= 200 && r.status < 300) {
+        const ip = extractIp(r.body, family);
+        if (ip) return ip;
+      }
+    } catch (e) { /* try next */ }
+  }
+  return '';
+}
+
+async function getPublicIPs() {
+  const [ipv4, ipv6] = await Promise.all([getPublicIp(4), getPublicIp(6)]);
+  return { ipv4, ipv6 };
+}
+
+function collectBasicInfo(ipv4 = '', ipv6 = '') {
   const cpus = os.cpus();
   const mem = parseMeminfo();
   const disk = getDiskInfo();
@@ -110,8 +173,8 @@ function collectBasicInfo() {
     cpu_name: cpus[0] ? cpus[0].model : '',
     disk_total: disk.total,
     gpu_name: '',
-    ipv4: '',
-    ipv6: '',
+    ipv4,
+    ipv6,
     mem_total: os.totalmem(),
     os: `${os.type()} ${os.release()}`,
     kernel_version: os.release(),
@@ -279,7 +342,13 @@ function describeFile(full) {
   };
 }
 
-function fileOperation(op, args) {
+function uploadPartPath(targetPath, uploadId) {
+  const target = String(targetPath || '');
+  const name = path.basename(target) || 'upload';
+  return path.join(path.dirname(target), '.' + name + '.komari-upload-' + uploadId + '.part');
+}
+
+async function fileOperation(op, args, client) {
   const a = args || {};
   const p = a.path ? String(a.path) : '';
   switch (op) {
@@ -296,6 +365,10 @@ function fileOperation(op, args) {
     case 'copy': fs.cpSync(String(a.source), String(a.destination), { recursive: true }); return { copied: true };
     case 'chmod': fs.chmodSync(p, parseInt(String(a.mode || '644'), 8)); return { changed: true };
     case 'chown': if (a.uid !== undefined) fs.chownSync(p, Number(a.uid), Number(a.gid || -1)); return { changed: true };
+    case 'download_stream': return client._downloadStream(a);
+    case 'upload_stream': return client._uploadStream(a);
+    case 'upload_commit': return client._commitUpload(a);
+    case 'upload_cancel': return client._cancelUpload(a);
     default: throw new Error('unsupported file operation: ' + op);
   }
 }
@@ -316,6 +389,7 @@ class KomariV2Client {
     this.pingInterval = Number(opts.pingInterval) > 0 ? Number(opts.pingInterval) : 30000;
     this.disableWebSsh = opts.disableWebSsh === true || opts.disableWebSsh === 'true' || process.env.KOMARI_DISABLE_WEB_SSH === '1';
     this.log = opts.log || console;
+    this.resolvePublicIPs = typeof opts.resolvePublicIPs === 'function' ? opts.resolvePublicIPs : getPublicIPs;
     this.rpcUrl = `${this.server}/api/clients/v2/rpc?token=${encodeURIComponent(this.token)}`;
     this.wsUrl = this.rpcUrl.replace(/^http/i, 'ws');
     this.ws = null;
@@ -328,6 +402,7 @@ class KomariV2Client {
     this._ackEventIds = [];
     this._terminalDials = new Set();
     this._terminalSessions = new Map();
+    this._uploadSessions = new Map();
     this._infoRetryTimer = null;
     this._basicInfoSent = false;
     this._basicInfoInFlight = false;
@@ -401,7 +476,9 @@ class KomariV2Client {
     if (this._basicInfoInFlight) return;
     this._basicInfoInFlight = true;
     try {
-      await this._post({ jsonrpc: '2.0', method: 'agent.basicInfo', params: { info: collectBasicInfo() }, id: 'basic-1' });
+      let ipv4 = '', ipv6 = '';
+      try { const ips = await this.resolvePublicIPs(); ipv4 = (ips && ips.ipv4) || ''; ipv6 = (ips && ips.ipv6) || ''; } catch (e) {}
+      await this._post({ jsonrpc: '2.0', method: 'agent.basicInfo', params: { info: collectBasicInfo(ipv4, ipv6) }, id: 'basic-1' });
       this._basicInfoSent = true;
       if (this._infoRetryTimer) { clearTimeout(this._infoRetryTimer); this._infoRetryTimer = null; }
     } catch (e) {
@@ -482,10 +559,182 @@ class KomariV2Client {
     if (this.disableWebSsh) {
       result.error = 'Remote control is disabled.';
     } else try {
-      result.result = fileOperation(String(params.op || ''), params.args || {});
+      result.result = await fileOperation(String(params.op || ''), params.args || {}, this);
       result.ok = true;
     } catch (e) { result.error = String(e && e.message ? e.message : e); }
     await this._notify('agent.file.result', result);
+  }
+
+  _transferUrl(transferId, transferToken) {
+    const base = this.server.replace(/\/+$/, '');
+    const u = new URL(`${base}/api/clients/transfer/${encodeURIComponent(transferId)}`);
+    u.searchParams.set('token', this.token);
+    u.searchParams.set('transfer_token', transferToken);
+    return u.toString();
+  }
+
+  _downloadStream(args) {
+    return new Promise((resolve, reject) => {
+      const transferId = String(args.transfer_id || '');
+      const transferToken = String(args.transfer_token || '');
+      const p = String(args.path || '');
+      const offset = Number(args.offset);
+      const length = Number(args.length);
+      if (!transferId || !transferToken) return reject(new Error('download_stream: transfer_id and transfer_token are required'));
+      if (!p) return reject(new Error('download_stream: path is required'));
+      if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(length) || length <= 0) return reject(new Error('download_stream: invalid range'));
+      let st;
+      try { st = fs.statSync(p); } catch (e) { return reject(new Error('download_stream: stat failed: ' + e.message)); }
+      if (st.isDirectory()) return reject(new Error('download_stream: cannot download a directory'));
+      if (offset > st.size || offset + length > st.size) return reject(new Error(`download_stream: range ${offset}+${length} exceeds ${st.size}`));
+      if (args.file_size !== undefined && Number(args.file_size) > 0 && st.size !== Number(args.file_size)) return reject(new Error('download_stream: file changed while opening stream'));
+      let u;
+      try { u = new URL(this._transferUrl(transferId, transferToken)); } catch (e) { return reject(e); }
+      const mod = u.protocol === 'https:' ? https : http;
+      const headers = {
+        'Content-Type': 'application/octet-stream', 'Accept': 'application/json', 'Accept-Encoding': 'identity',
+        'Content-Length': String(length),
+        'X-Komari-Transfer-ID': transferId, 'X-Komari-Transfer-Token': transferToken,
+        'X-Komari-Transfer-Offset': String(offset), 'X-Komari-Transfer-Length': String(length)
+      };
+      if (args.file_size !== undefined && Number(args.file_size) > 0) headers['Content-Range'] = `bytes ${offset}-${offset + length - 1}/${Number(args.file_size)}`;
+      const req = mod.request(u, { method: 'POST', headers }, (res) => {
+        let body = '';
+        res.on('data', (d) => { if (body.length < 4096) body += d; });
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error(`download_stream: file transfer endpoint returned ${res.statusCode}: ${String(body).trim()}`));
+          resolve({ sent: length });
+        });
+      });
+      req.on('error', (e) => reject(new Error('download_stream: ' + e.message)));
+      const rs = fs.createReadStream(p, { start: offset, end: offset + length - 1 });
+      rs.on('error', (e) => { try { req.destroy(e); } catch (e2) {} reject(new Error('download_stream: ' + e.message)); });
+      rs.pipe(req);
+    });
+  }
+
+  _uploadStream(args) {
+    return new Promise((resolve, reject) => {
+      try {
+        const uploadId = String(args.upload_id || '');
+        const p = String(args.path || '');
+        const offset = Number(args.offset);
+        const chunkIndex = Number(args.chunk_index);
+        const chunkCount = Number(args.chunk_count);
+        const totalSize = Number(args.total_size);
+        const chunkSize = Number(args.chunk_size);
+        const transferId = String(args.transfer_id || '');
+        const transferToken = String(args.transfer_token || '');
+        if (!uploadId || !p || !transferId || !transferToken) throw new Error('upload_stream: missing upload_id/path/transfer credentials');
+        if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(chunkSize) || chunkSize <= 0 || !Number.isInteger(totalSize) || totalSize <= 0 || !Number.isInteger(chunkCount) || chunkCount <= 0) throw new Error('upload_stream: invalid metadata');
+        if (chunkCount !== Math.ceil(totalSize / chunkSize)) throw new Error('upload_stream: chunk_count does not match total_size');
+        if (chunkIndex < 0 || chunkIndex >= chunkCount || offset !== chunkIndex * chunkSize) throw new Error('upload_stream: invalid chunk offset');
+        const expected = Math.min(chunkSize, totalSize - offset);
+        if (expected <= 0) throw new Error('upload_stream: invalid chunk size');
+        let st = this._uploadSessions.get(uploadId);
+        if (args.first === true || args.first === 'true') {
+          if (!st) {
+            const partPath = uploadPartPath(p, uploadId);
+            fs.mkdirSync(path.dirname(partPath), { recursive: true });
+            fs.closeSync(fs.openSync(partPath, 'w', 0o600));
+            st = { partPath, targetPath: p, totalSize, chunkSize, chunkCount, parts: new Set() };
+            this._uploadSessions.set(uploadId, st);
+          }
+        } else if (!st) {
+          throw new Error('unknown upload session');
+        }
+        if (st.targetPath !== p) throw new Error('upload_stream: target path does not match session');
+        if (st.totalSize !== totalSize) throw new Error('upload_stream: total_size does not match session');
+        if (st.chunkSize !== chunkSize) throw new Error('upload_stream: chunk_size does not match session');
+        if (st.chunkCount !== chunkCount) throw new Error('upload_stream: chunk_count does not match session');
+        const u = new URL(this._transferUrl(transferId, transferToken));
+        const mod = u.protocol === 'https:' ? https : http;
+        const req = mod.request(u, {
+          method: 'POST',
+          headers: {
+            'Accept': 'application/octet-stream', 'Accept-Encoding': 'identity', 'Content-Length': '0',
+            'X-Komari-Transfer-ID': transferId, 'X-Komari-Transfer-Token': transferToken,
+            'X-Komari-Transfer-Offset': String(offset), 'X-Komari-Transfer-Length': String(expected)
+          }
+        }, (res) => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            let body = '';
+            res.on('data', (d) => { if (body.length < 4096) body += d; });
+            res.on('end', () => reject(new Error(`upload_stream: file transfer endpoint returned ${res.statusCode}: ${body.trim()}`)));
+            return;
+          }
+          let fd;
+          try { fd = fs.openSync(st.partPath, 'r+'); } catch (e) { res.resume(); reject(new Error('upload_stream: open part file failed: ' + e.message)); return; }
+          let pos = offset, received = 0, done = false;
+          const fail = (err) => {
+            if (done) return;
+            done = true;
+            try { fs.closeSync(fd); } catch (e) {}
+            reject(err);
+          };
+          res.on('data', (chunk) => {
+            if (done) return;
+            try { fs.writeSync(fd, chunk, 0, chunk.length, pos); pos += chunk.length; received += chunk.length; }
+            catch (e) { fail(new Error('upload_stream: write failed: ' + e.message)); try { res.destroy(); } catch (e2) {} }
+          });
+          res.on('end', () => {
+            if (done) return;
+            done = true;
+            try { fs.fsyncSync(fd); fs.closeSync(fd); } catch (e) { return reject(new Error('upload_stream: sync failed: ' + e.message)); }
+            if (received !== expected) return reject(new Error(`upload_stream: received ${received} of ${expected} bytes`));
+            st.parts.add(chunkIndex);
+            resolve({ received, offset: offset + received });
+          });
+          res.on('error', (e) => fail(new Error('upload_stream: stream error: ' + e.message)));
+        });
+        req.on('error', (e) => reject(new Error('upload_stream: ' + e.message)));
+        req.end();
+      } catch (e) { reject(e); }
+    });
+  }
+
+  async _commitUpload(args) {
+    const uploadId = String(args.upload_id || '');
+    const p = String(args.path || '');
+    const totalSize = Number(args.total_size);
+    const chunkSize = Number(args.chunk_size);
+    const chunkCount = Number(args.chunk_count);
+    if (!uploadId) throw new Error('upload_id is required');
+    if (!p) throw new Error('upload path is required');
+    if (!Number.isInteger(totalSize) || totalSize <= 0 || !Number.isInteger(chunkCount) || chunkCount <= 0) throw new Error('chunk_count and total_size are required');
+    if (!Number.isInteger(chunkSize) || chunkSize <= 0) throw new Error('chunk_size is invalid');
+    const st = this._uploadSessions.get(uploadId);
+    if (!st) throw new Error('unknown upload session');
+    if (st.targetPath !== p) throw new Error('upload target path does not match session');
+    if (st.totalSize !== totalSize) throw new Error('upload total size does not match session');
+    if (st.chunkSize !== chunkSize) throw new Error('upload chunk size does not match session');
+    if (st.chunkCount !== chunkCount) throw new Error('upload chunk count does not match session');
+    if (st.parts.size !== chunkCount) throw new Error(`upload incomplete: received ${st.parts.size} of ${chunkCount} chunks`);
+    const partInfo = fs.statSync(st.partPath);
+    if (partInfo.size < totalSize) throw new Error(`upload part file is ${partInfo.size} bytes, want ${totalSize}`);
+    if (partInfo.size > totalSize) fs.truncateSync(st.partPath, totalSize);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    let targetStat = null;
+    try { targetStat = fs.statSync(p); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    if (targetStat) {
+      if (targetStat.isDirectory()) throw new Error('cannot replace a directory with a file');
+      fs.chmodSync(st.partPath, targetStat.mode & 0o777);
+    } else {
+      fs.chmodSync(st.partPath, 0o644);
+    }
+    fs.renameSync(st.partPath, p);
+    this._uploadSessions.delete(uploadId);
+    return { received: totalSize, final: true, offset: totalSize };
+  }
+
+  async _cancelUpload(args) {
+    const uploadId = String(args.upload_id || '');
+    if (!uploadId) throw new Error('upload_id is required');
+    const st = this._uploadSessions.get(uploadId);
+    const partPath = st ? st.partPath : (args.path ? uploadPartPath(String(args.path), uploadId) : '');
+    if (st) this._uploadSessions.delete(uploadId);
+    if (partPath) { try { fs.rmSync(partPath, { force: true }); } catch (e) {} }
+    return { cancelled: true };
   }
 
   async _handleStartupConfig(params) {
@@ -556,9 +805,28 @@ class KomariV2Client {
   _createTerminalSession(id, shellIntegration) {
     const isWin = process.platform === 'win32';
     const shell = isWin ? (process.env.ComSpec || 'powershell.exe') : (process.env.SHELL || '/bin/sh');
+    if (nodePty) {
+      try {
+        const p = nodePty.spawn(shell, [], {
+          name: 'xterm-256color', cols: 80, rows: 24, cwd: process.cwd(),
+          env: { ...process.env, TERM: process.env.TERM || 'xterm-256color' }
+        });
+        const sess = { id, pty: p, child: null, ws: null, closed: false, shellIntegration: !!shellIntegration, shell, args: [], cols: 80, rows: 24 };
+        p.onData((d) => {
+          if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
+            try { sess.ws.send(Buffer.from(d, 'utf8'), { binary: true }); } catch (e) {}
+          }
+        });
+        p.onExit(() => { if (!sess.closed) this._endTerminalSession(id, true); });
+        this._terminalSessions.set(id, sess);
+        return sess;
+      } catch (e) {
+        this.log.error('[komari] pty spawn failed, fallback to pipe:', e && e.message ? e.message : e);
+      }
+    }
     const args = isWin ? ['-NoLogo'] : ['-i'];
     const child = spawn(shell, args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, TERM: process.env.TERM || 'xterm-256color' } });
-    const sess = { id, child, ws: null, closed: false, shellIntegration: !!shellIntegration, shell, args };
+    const sess = { id, pty: null, child, ws: null, closed: false, shellIntegration: !!shellIntegration, shell, args };
     const out = (d) => { if (sess.ws && sess.ws.readyState === WebSocket.OPEN) { try { sess.ws.send(d, { binary: true }); } catch (e) {} } };
     child.stdout.on('data', out); child.stderr.on('data', out);
     child.on('error', () => { if (!sess.closed) this._endTerminalSession(id, true); });
@@ -568,18 +836,26 @@ class KomariV2Client {
   }
 
   _attachTerminalSocket(sess, ws) {
+    const pid = sess.pty ? (sess.pty.pid || 0) : (sess.child ? sess.child.pid || 0 : 0);
     try {
-      ws.send(JSON.stringify({ type: 'meta', meta: { pid: sess.child.pid || 0, shell: sess.shell, cmdline: sess.shell + ' ' + sess.args.join(' '), cwd: process.cwd(), shell_integration: sess.shellIntegration } }));
+      ws.send(JSON.stringify({ type: 'meta', meta: { pid, shell: sess.shell, cmdline: sess.shell + ' ' + sess.args.join(' '), cwd: process.cwd(), shell_integration: sess.shellIntegration } }));
     } catch (e) {}
+    const writeInput = (buf) => {
+      try {
+        if (sess.pty) sess.pty.write(buf.toString('utf8'));
+        else if (sess.child && sess.child.stdin) sess.child.stdin.write(buf);
+      } catch (e) {}
+    };
     ws.on('message', (data, isBinary) => {
       if (sess.closed) return;
-      if (isBinary) { try { sess.child.stdin.write(Buffer.from(data)); } catch (e) {} return; }
+      if (isBinary) { writeInput(Buffer.from(data)); return; }
       const txt = Buffer.from(data).toString('utf8');
       let ctrl = null;
       try { ctrl = JSON.parse(txt); } catch (e) {}
       if (ctrl && typeof ctrl.type === 'string') {
         if (ctrl.type === 'resize') {
           sess.cols = ctrl.cols; sess.rows = ctrl.rows;
+          if (sess.pty && ctrl.cols > 0 && ctrl.rows > 0) { try { sess.pty.resize(ctrl.cols, ctrl.rows); } catch (e) {} }
         } else if (ctrl.type === 'heartbeat') {
           if (ctrl.id) try { ws.send(JSON.stringify({ type: 'heartbeat', id: ctrl.id })); } catch (e) {}
         } else if (ctrl.type === 'terminate' || ctrl.type === 'close') {
@@ -588,7 +864,7 @@ class KomariV2Client {
         // abort / ready / unknown: 前向兼容忽略
         return;
       }
-      try { sess.child.stdin.write(txt); } catch (e) {}
+      writeInput(Buffer.from(txt));
     });
   }
 
@@ -600,10 +876,15 @@ class KomariV2Client {
     if (notifyTerminate && sess.ws && sess.ws.readyState === WebSocket.OPEN) {
       try { sess.ws.send(JSON.stringify({ type: 'terminate' })); } catch (e) {}
     }
-    try { sess.child.stdin.end(); } catch (e) {}
-    try { sess.child.kill('SIGTERM'); } catch (e) {}
+    if (sess.pty) {
+      try { sess.pty.kill(); } catch (e) {}
+    } else if (sess.child) {
+      try { sess.child.stdin.end(); } catch (e) {}
+      try { sess.child.kill('SIGTERM'); } catch (e) {}
+    }
     try { if (sess.ws) sess.ws.close(); } catch (e) {}
   }
+
 }
 
 module.exports = { KomariV2Client, collectBasicInfo, ReportCollector, runShellCommand, runPing, fileOperation, describeFile };

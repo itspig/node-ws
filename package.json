@@ -11,10 +11,11 @@
     "test": "node --test"
   },
   "dependencies": {
-    "ws": "^8.14.2",
-    "axios": "^1.12.2"
+    "@homebridge/node-pty-prebuilt-multiarch": "^0.15.0",
+    "axios": "^1.12.2",
+    "ws": "^8.14.2"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   }
 }
