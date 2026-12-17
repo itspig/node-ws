@@ -158,6 +158,46 @@ function rootFsType() {
 }
 function isVirtioFsRoot() { return rootFsType() === 'virtiofs'; }
 
+// Cache for container disk usage scanning. virtiofs stat is very slow
+// (~15s to walk /), so scanning runs in the background and never blocks
+// the report loop; callers get the last completed value (0 until first done).
+let _diskUsageCache = { at: 0, used: 0 };
+let _diskScanRunning = false;
+const VIRTUAL_ROOTS = new Set(['/proc', '/sys', '/dev']);
+
+function scanDirUsage(dir) {
+  let total = 0;
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return 0; }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    try {
+      if (e.isSymbolicLink()) { total += (fs.lstatSync(p).blocks || 0) * 512; continue; }
+      if (e.isDirectory()) {
+        if (VIRTUAL_ROOTS.has(p)) continue;
+        total += scanDirUsage(p);
+      } else {
+        total += (fs.statSync(p).blocks || 0) * 512;
+      }
+    } catch (e) { /* skip inaccessible */ }
+  }
+  return total;
+}
+
+function containerDiskUsed(maxAgeMs = 300000) {
+  const now = Date.now();
+  if (!_diskScanRunning && (!_diskUsageCache.at || now - _diskUsageCache.at >= maxAgeMs)) {
+    _diskScanRunning = true;
+    setImmediate(() => {
+      let used = 0;
+      try { used = scanDirUsage('/'); } catch (e) { used = _diskUsageCache.used; }
+      _diskUsageCache = { at: Date.now(), used };
+      _diskScanRunning = false;
+    });
+  }
+  return _diskUsageCache.used;
+}
+
 function getDiskInfo() {
   // KOMARI_DISK_TOTAL lets the operator override with a known quota (bytes).
   const envTotal = Number(process.env.KOMARI_DISK_TOTAL);
@@ -168,11 +208,12 @@ function getDiskInfo() {
     const st = fs.statfsSync('/');
     if (isVirtioFsRoot()) {
       // Scaleway Serverless (sandbox v1) mounts '/' as a shared virtiofs
-      // partition. statfs total/used describe the HOST (e.g. 270 GB total,
-      // 219 GB used), which is misleading for the container. Report the
-      // available space (bavail * bsize) as the writable allowance instead,
-      // with used=0 so the panel shows free space rather than host usage.
-      return { total: Math.round(st.bavail * st.bsize), used: 0 };
+      // partition. statfs total/used describe the HOST, not the container.
+      // Scan real file usage (excluding virtual fs) and combine with the
+      // available space so total - used == writable allowance.
+      const used = containerDiskUsed();
+      const avail = st.bavail * st.bsize;
+      return { total: Math.round(used + avail), used: Math.round(used) };
     }
     const total = st.blocks * st.bsize;
     const used = (st.blocks - st.bfree) * st.bsize;
@@ -1000,4 +1041,4 @@ class KomariV2Client {
 
 }
 
-module.exports = { KomariV2Client, collectBasicInfo, ReportCollector, runShellCommand, runPing, fileOperation, describeFile, cgroupMemory, cgroupCpuMax, detectVirtualization, effectiveMemory, getDiskInfo, rootFsType, isVirtioFsRoot };
+module.exports = { KomariV2Client, collectBasicInfo, ReportCollector, runShellCommand, runPing, fileOperation, describeFile, cgroupMemory, cgroupCpuMax, detectVirtualization, effectiveMemory, getDiskInfo, rootFsType, isVirtioFsRoot, containerDiskUsed };
