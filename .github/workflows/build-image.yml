@@ -6,6 +6,7 @@ on:
     paths:
       - 'Dockerfile'
       - 'index.js'
+      - 'komari-v2.js'
       - 'package.json'
   pull_request:
     branches: [ main ]
