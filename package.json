@@ -1,19 +1,20 @@
 {
   "name": "node-ws",
   "version": "1.0.0",
-  "description": "Node.js Server",
+  "description": "Node.js VLESS+WS server fork: early data, DoH, XUDP and Komari v2",
   "main": "index.js",
   "author": "eooce",
   "license": "GPL-3.0",
   "private": false,
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test"
   },
   "dependencies": {
     "ws": "^8.14.2",
     "axios": "^1.12.2"
   },
   "engines": {
-    "node": ">=14"
+    "node": ">=18"
   }
 }

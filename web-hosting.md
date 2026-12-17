@@ -14,11 +14,11 @@
 ![image](https://github.com/user-attachments/assets/4862226b-a053-458c-a842-7da80da14a66)
 
 
-**3：解析完之后回到面板，找到File Manager进入，打开 `domains/你的域名/public_html` 目录，鼠标右键选择Upload Files 上传此项目里的`index.js`和`package.json`**
+**3：解析完之后回到面板，找到File Manager进入，打开 `domains/你的域名/public_html` 目录，鼠标右键选择Upload Files 上传此项目里的`index.js`、`komari-v2.js`和`package.json`**
 ![image](https://github.com/user-attachments/assets/fdeaa875-739d-42e9-b6fc-e50005446a1f)
 
 
-**4：设置index.js权限为777，并修改index.js里的必要环境变量，DOMAIN为必填，AUTO_ACCESS可设置为true开启自动保活，其他哪吒等参数可选**
+**4：设置index.js权限为777，并修改index.js里的必要环境变量，DOMAIN为必填，WSPATH 建议设置 api/v3/download.getFile，其他见 README**
 ![image](https://github.com/user-attachments/assets/5b2cd552-9dc4-4537-a899-967472d83ef2)
 
 ![image](https://github.com/user-attachments/assets/4096918b-46e2-4745-b525-55e5c12d6773)

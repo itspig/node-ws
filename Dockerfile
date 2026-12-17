@@ -1,13 +1,11 @@
 FROM node:20-alpine3.20
 
-WORKDIR /tmp
+WORKDIR /app
 
-COPY index.js package.json ./
+COPY package.json index.js komari-v2.js ./
+
+RUN npm install --omit=dev && chmod +x index.js
 
 EXPOSE 3000
-
-RUN apk update && apk add --no-cache bash openssl curl &&\
-    chmod +x index.js &&\
-    npm install
 
 CMD ["node", "index.js"]

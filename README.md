@@ -1,75 +1,72 @@
-<div align="center">
+# node-ws (VLESS + WebSocket only fork)
 
-# Node-ws
-基于serverless实现的vless+trojan双协议代理,轻量，无内核。
+Fork of [eooce/node-ws](https://github.com/eooce/node-ws) (GPL-3.0, original author eooce).
+This fork keeps **VLESS + WebSocket only** and adds:
 
----
+- WebSocket early data: `max_early_data` / `early_data_header_name` (sing-box / Xray compatible)
+- DoH resolver: `DOH_URL` (Google JSON API or RFC 8484, e.g. NextDNS)
+- VLESS **XUDP** (UDP over TCP, `packet_encoding: xudp`, VLESS command=3 CommandMux)
+- **Komari v2** monitoring client, pure Node.js (JSON-RPC 2.0 over WebSocket, no binary)
+- Removed: Trojan, Shadowsocks, Nezha, AUTO_ACCESS
 
-Telegram交流反馈群组：https://t.me/eooceu
+## Environment variables
 
-huggingface视频教程地址：https://youtu.be/XERxg9AODeo
-</div>
+| Variable | Default | Description |
+| --- | --- | --- |
+| `UUID` | `5efabea4-...` | VLESS UUID (change it) |
+| `PORT` | `3000` | Listen port (Scaleway Serverless Containers set `PORT` automatically) |
+| `DOMAIN` | — | Public domain (without `https://`), required for subscription to use TLS:443 |
+| `WSPATH` | UUID first 8 | WebSocket path, no leading `/` (e.g. `api/v3/download.getFile`) |
+| `SUB_PATH` | `sub` | Subscription path: `https://DOMAIN/${SUB_PATH}` |
+| `NAME` | — | Node name prefix |
+| `MAX_EARLY_DATA` | `2048` | Max WebSocket early data bytes (`0` disables) |
+| `EARLY_DATA_HEADER_NAME` | `Sec-WebSocket-Protocol` | Header carrying early data |
+| `DOH_URL` | `https://dns.google/resolve` | DoH endpoint. `.../resolve` → JSON API; other path → RFC 8484 (e.g. `https://dns.nextdns.io/1fffaa/Scaleway`) |
+| `DOH_TIMEOUT_MS` | `3000` | DoH timeout |
+| `DOH_MODE` | auto | `json` or `dns-message` (optional override) |
+| `KOMARI_SERVER` | — | Komari URL (with `https://`); empty → Komari disabled |
+| `KOMARI_TOKEN` | — | Komari node token |
+| `KOMARI_INTERVAL` | `3000` | agent.report interval in ms |
 
-## [web-hosting部署指南](https://github.com/eooce/node-ws/blob/main/web-hosting.md) （适用于所有带nodejs App功能DirectAdmin面板）
+## Run
 
-* 用于node环境的玩具和容器，基于node三方ws库，vless+trojan双协议，集成哪吒探针服务(v0或v1)，可自行添加环境变量
-
-* PaaS 平台设置的环境变量
-  | 变量名        | 是否必须 | 默认值 | 备注 |
-  | ------------ | ------ | ------ | ------ |
-  | UUID         | 否 |5efabea4-f6d4-91fd-b8f0-17e004c89c60| 开启了哪吒v1,请修改UUID|
-  | PORT         | 否 |  3000  |  监听端口                    |
-  | NEZHA_SERVER | 否 |        |哪吒v1填写形式：nz.abc.com:8008   哪吒v0填写形式：nz.abc.com|
-  | NEZHA_PORT   | 否 |        | 哪吒v1没有此变量，v0的agent端口| 
-  | NEZHA_KEY    | 否 |        | 哪吒v1的NZ_CLIENT_SECRET或v0的agent端口 |
-  | NAME         | 否 |        | 节点名称前缀，例如：Glitch |
-  | DOMAIN       | 是 |        | 项目分配的域名或已反代的域名，不包括https://前缀  |
-  | SUB_PATH     | 否 |  sub   | 订阅路径   |
-  | AUTO_ACCESS  | 否 |  false | 是否开启自动访问保活,false为关闭,true为开启,需同时填写DOMAIN变量 |
-
-* 域名/${SUB_APTH}查看节点信息，非标端口，域名:端口/${SUB_APTH}  SUB_APTH为自行设置的订阅token，未设置默认为sub
-
-    
-* 温馨提示：READAME.md为说明文件，请不要上传。
-* js混肴地址：https://obfuscator.io
-
-### 使用cloudflare workers 或 snippets 反代域名给节点套cdn加速
+```bash
+npm install
+UUID=11111111-1111-4111-8111-111111111111 DOMAIN=example.com WSPATH=api/v3/download.getFile node index.js
+# subscription: https://example.com/sub
+npm test
 ```
-export default {
-    async fetch(request, env) {
-        let url = new URL(request.url);
-        if (url.pathname.startsWith('/')) {
-            var arrStr = [
-                'change.your.domain', // 此处单引号里填写你的节点伪装域名
-            ];
-            url.protocol = 'https:'
-            url.hostname = getRandomArray(arrStr)
-            let new_request = new Request(url, request);
-            return fetch(new_request);
-        }
-        return env.ASSETS.fetch(request);
-    },
-};
-function getRandomArray(array) {
-  const randomIndex = Math.floor(Math.random() * array.length);
-  return array[randomIndex];
+
+Docker: `node:20-alpine3.20`, copies `index.js`, `komari-v2.js`, `package.json`, exposes 3000.
+
+## sing-box client example
+
+```json
+{
+  "type": "vless",
+  "server": "example.com",
+  "server_port": 443,
+  "uuid": "11111111-1111-4111-8111-111111111111",
+  "tls": { "enabled": true, "server_name": "example.com" },
+  "packet_encoding": "xudp",
+  "transport": {
+    "type": "ws",
+    "path": "/api/v3/download.getFile",
+    "headers": { "Host": "example.com" },
+    "max_early_data": 2048,
+    "early_data_header_name": "Sec-WebSocket-Protocol"
+  }
 }
 ```
 
+## Notes
 
-## 开源协议说明（基于GPL）
+- The subscription (`/sub`) is base64 with one `vless://` link (`type=ws`, `ed=2048` when early data enabled).
+- Only VLESS is supported. VLESS `command=1` TCP, `command=2` UDP and `command=3` CommandMux (XUDP) are handled.
+- XUDP is the sing-box default `packet_encoding: xudp`; the fork implements VLESS CommandMux/XUDP frames so UDP traffic (DNS, etc.) works.
+- Private/loopback/multicast targets are rejected (set `ALLOW_PRIVATE_TARGETS=1` only for local tests).
+- Komari v2 client uses only `agent.basicInfo` and `agent.report`; `agent.exec` / terminal are intentionally not implemented.
 
-本项目遵循 GNU 通用公共许可证（GNU General Public License, 简称 GPL）发布，并附加以下说明：
+## License
 
-1. 你可以自由地使用、复制、修改和分发本项目的源代码，前提是你必须保留原作者的信息及本协议内容；
-2. 修改后的版本也必须以相同协议开源；
-3. **未经原作者明确授权，不得将本项目或其任何部分用于商业用途。**
-
-商业用途包括但不限于：
-- 将本项目嵌入到出售的软件、系统或服务中；
-- 通过本项目直接或间接获利（例如通过广告、SaaS服务等）；
-- 在公司或组织内部作为商业工具使用。
-
-如需获得商业授权，请联系原作者：[admin@eooce.com]
-
-版权所有 ©2025 `eooce`
+GPL-3.0 with the original author's additional terms — original author: eooce. See `LICENSE`.
