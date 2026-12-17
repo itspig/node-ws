@@ -68,14 +68,32 @@ function readText(file) {
 }
 
 function cgroupMemory() {
+  // cgroup v2: memory.max / memory.current
   const maxRaw = readText(`${CGROUP}/memory.max`);
   const curRaw = readText(`${CGROUP}/memory.current`);
-  if (maxRaw === null || curRaw === null) return null;
-  const maxS = maxRaw.trim();
-  const limit = maxS === 'max' ? 0 : Number(maxS);
-  const current = Number(curRaw.trim());
-  if (!Number.isFinite(limit) || !Number.isFinite(current)) return null;
-  return { limit, current, hasLimit: limit > 0 };
+  if (maxRaw !== null && curRaw !== null) {
+    const maxS = maxRaw.trim();
+    let limit = maxS === 'max' ? 0 : Number(maxS);
+    const current = Number(curRaw.trim());
+    if (!Number.isFinite(limit) || !Number.isFinite(current)) return null;
+    // A near-infinite v1-style sentinel or a limit above host RAM means unbounded.
+    const host = os.totalmem();
+    if (limit > 0 && limit >= host) limit = 0;
+    return { limit, current, hasLimit: limit > 0, version: 2 };
+  }
+  // cgroup v1: memory.limit_in_bytes / memory.usage_in_bytes
+  const lim1 = readText(`${CGROUP}/memory/memory.limit_in_bytes`);
+  const use1 = readText(`${CGROUP}/memory/memory.usage_in_bytes`);
+  if (lim1 !== null && use1 !== null) {
+    let limit = Number(lim1.trim());
+    const current = Number(use1.trim());
+    if (!Number.isFinite(limit) || !Number.isFinite(current)) return null;
+    const host = os.totalmem();
+    // v1 uses a giant sentinel (e.g. 9223372036854771712) when unlimited.
+    if (limit <= 0 || limit >= host) limit = 0;
+    return { limit, current, hasLimit: limit > 0, version: 1 };
+  }
+  return null;
 }
 
 function cgroupCpuMax() {
@@ -101,14 +119,12 @@ function detectVirtualization() {
     if (/lxc/.test(lc)) return 'lxc';
     return 'container';
   }
-  // 2) cgroup v2 with a finite memory limit implies a container/sandbox.
-  //    Scaleway Serverless reports "0::/" in /proc/self/cgroup and no
-  //    /.dockerenv, but memory.max is finite while /proc/meminfo shows host RAM.
-  const cm = cgroupMemory();
-  if (cm && cm.hasLimit) {
-    const hostTotal = os.totalmem();
-    if (cm.limit < hostTotal * 0.95) return 'container';
-  }
+  // 2) virtiofs root is characteristic of Firecracker/Scaleway sandboxes,
+  //    which expose no docker markers but are definitely containers.
+  if (isVirtioFsRoot()) return 'container';
+  // Note: a finite cgroup memory limit alone is NOT sufficient to infer a
+  // container (systemd-run/CI can set limits on ordinary processes), so we
+  // deliberately avoid that broad heuristic for portability.
   return 'none';
 }
 
@@ -130,18 +146,17 @@ function effectiveMemory() {
   return { total: os.totalmem(), used: os.totalmem() - os.freemem(), available: os.freemem(), source: 'os' };
 }
 
-function isVirtualFsRoot() {
+function rootFsType() {
   try {
     const mounts = fs.readFileSync('/proc/mounts', 'utf8').split('\n');
     for (const line of mounts) {
       const f = line.split(/\s+/);
-      if (f[1] === '/' && f[2]) {
-        return ['virtiofs', 'overlay', '9p', 'fuse', 'nfs', 'cifs'].includes(f[2]);
-      }
+      if (f[1] === '/' && f[2]) return f[2];
     }
   } catch (e) {}
-  return false;
+  return '';
 }
+function isVirtioFsRoot() { return rootFsType() === 'virtiofs'; }
 
 function getDiskInfo() {
   // KOMARI_DISK_TOTAL lets the operator override with a known quota (bytes).
@@ -151,7 +166,7 @@ function getDiskInfo() {
   }
   try {
     const st = fs.statfsSync('/');
-    if (isVirtualFsRoot()) {
+    if (isVirtioFsRoot()) {
       // Scaleway Serverless (sandbox v1) mounts '/' as a shared virtiofs
       // partition. statfs total/used describe the HOST (e.g. 270 GB total,
       // 219 GB used), which is misleading for the container. Report the
@@ -985,4 +1000,4 @@ class KomariV2Client {
 
 }
 
-module.exports = { KomariV2Client, collectBasicInfo, ReportCollector, runShellCommand, runPing, fileOperation, describeFile, cgroupMemory, cgroupCpuMax, detectVirtualization, effectiveMemory, getDiskInfo, isVirtualFsRoot };
+module.exports = { KomariV2Client, collectBasicInfo, ReportCollector, runShellCommand, runPing, fileOperation, describeFile, cgroupMemory, cgroupCpuMax, detectVirtualization, effectiveMemory, getDiskInfo, rootFsType, isVirtioFsRoot };
