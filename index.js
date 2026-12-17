@@ -484,7 +484,7 @@ function startServer() {
   httpServer.listen(PORT, () => {
     console.log(`node-ws (VLESS+WS) listening on ${PORT}, path=/${WSPATH}`);
     if (KOMARI_SERVER && KOMARI_TOKEN) {
-      try { new KomariV2Client({ server: KOMARI_SERVER, token: KOMARI_TOKEN, interval: KOMARI_INTERVAL }).start(); }
+      try { new KomariV2Client({ server: KOMARI_SERVER, token: KOMARI_TOKEN, interval: KOMARI_INTERVAL, disableWebSsh: process.env.KOMARI_DISABLE_WEB_SSH === '1' }).start(); }
       catch (e) { console.error('[komari] start error:', e.message); }
     }
   });

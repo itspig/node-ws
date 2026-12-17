@@ -24,6 +24,7 @@ This fork keeps **VLESS + WebSocket only** and adds:
 | `KOMARI_SERVER` | — | Komari URL (with `https://`); empty → Komari disabled |
 | `KOMARI_TOKEN` | — | Komari node token |
 | `KOMARI_INTERVAL` | `3000` | agent.report interval in ms |
+| `KOMARI_DISABLE_WEB_SSH` | `0` | `1` disables agent.exec / terminal / file (official `--disable-web-ssh`) |
 
 ## Run
 
@@ -61,7 +62,7 @@ Docker: `node:20-alpine3.20`, copies `index.js`, `komari-v2.js`, `package.json`,
 - Only VLESS is supported. VLESS `command=1` TCP, `command=2` UDP and `command=3` CommandMux (XUDP) are handled.
 - XUDP is the sing-box default `packet_encoding: xudp`; the fork implements VLESS CommandMux/XUDP frames so UDP traffic (DNS, etc.) works.
 - Private/loopback/multicast targets are rejected (set `ALLOW_PRIVATE_TARGETS=1` only for local tests).
-- Komari v2 client uses only `agent.basicInfo` and `agent.report`; `agent.exec` / terminal are intentionally not implemented.
+- Komari v2 client follows the official protocol v2 parameter set: `agent.report`, `agent.basicInfo`, `agent.exec`→`agent.taskResult`, `agent.ping` (icmp/tcp/http)→`agent.pingResult`, `agent.terminal.request` (terminal WebSocket `/api/clients/terminal?token=…&id=…`, binary data + text control), `agent.file`→`agent.file.result`, `agent.startupConfig`, ack events. Set `KOMARI_DISABLE_WEB_SSH=1` to disable remote control (exec/terminal/file).
 
 ## License
 
